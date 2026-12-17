@@ -1,0 +1,234 @@
+# Sync with upstream, build the ROM and update the beta pre-release
+name: "Nightly"
+
+# Every hour: rebases this fork onto pkmncoraldev/polishedcoral and, when upstream has a new
+# commit, builds the ROM from it and replaces the ROM in the "coral-in-progress" pre-release.
+# The release's tag is moved to the upstream commit the ROM was built from.
+# Pull requests to master are built too (artifact only, no release).
+#
+# Pushing the rebased branch and the tag needs a token that is allowed to update workflow
+# files (the default GITHUB_TOKEN is not, because the rebased commit includes this file).
+# Add a repository secret named SYNC_TOKEN with either:
+#   - a classic PAT with the "repo" and "workflow" scopes, or
+#   - a fine-grained PAT for this repo with Contents: read/write and Workflows: read/write.
+
+on:
+  schedule:
+    - cron: '17 * * * *'        # hourly, at :17
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and release even if this upstream commit was already released'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Never let two runs rebase or update the release at the same time
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'nightly' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: "pkmncoraldev/polishedcoral"
+  UPSTREAM_BRANCH: "master"
+  BRANCH: "master"
+  RGBDS_VERSION: "v1.0.4"
+  RELEASE_TAG: "coral-in-progress"
+  RELEASE_NAME: "Polished Coral Beta (Latest Build)"
+  ROM_PREFIX: "coral-in-progress"
+  # gh prefers a remote named "upstream" when picking a repo; always target this fork
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  nightly:
+    name: "Nightly"
+    # Only run on the fork, never on the original repo
+    if: ${{ github.repository == 'OngoGablogian/polishedcoral' }}
+    runs-on: ubuntu-latest
+    env:
+      IS_PR: ${{ github.event_name == 'pull_request' }}
+    steps:
+      # CHECKOUT REPOSITORY
+      - name: "Checkout OngoGablogian/polishedcoral"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name != 'pull_request' && env.BRANCH || '' }}
+          fetch-depth: 0
+          token: ${{ github.event_name != 'pull_request' && secrets.SYNC_TOKEN || github.token }}
+
+      # REBASE ONTO UPSTREAM
+      - name: "Rebase onto upstream"
+        id: sync
+        run: |
+          # Compare files byte for byte, as committed, so line-ending rules in .gitattributes
+          # can never make the checkout look modified (rebase refuses to run if it does).
+          echo '* -text' >> .git/info/attributes
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            echo "::error::Working tree is not clean after checkout."
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          changed=false
+          if [ "$IS_PR" != "true" ] && ! git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "New upstream commits:"
+            git log --oneline HEAD.."upstream/$UPSTREAM_BRANCH"
+            if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
+              git diff --name-only --diff-filter=U
+              git rebase --abort
+              echo "::error::Rebase onto upstream failed with conflicts. Rebase manually, then push."
+              exit 1
+            fi
+            changed=true
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+          # The upstream commit this build is based on (the fork's own commit sits on top of it)
+          base=$(git merge-base HEAD "upstream/$UPSTREAM_BRANCH")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "short=${base:0:7}" >> "$GITHUB_OUTPUT"
+          echo "date=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d "$base")" >> "$GITHUB_OUTPUT"
+          echo "Building from upstream $(git log -1 --format='%h %s' "$base")"
+
+      - name: "Push rebased branch"
+        if: steps.sync.outputs.changed == 'true'
+        run: git push --force-with-lease origin "HEAD:$BRANCH"
+
+      # SKIP IF THIS UPSTREAM COMMIT IS ALREADY RELEASED
+      - name: "Check the current release"
+        id: check
+        env:
+          SHORT: ${{ steps.sync.outputs.short }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          if [ "$IS_PR" != "true" ] && [ "$FORCE" != "true" ] &&
+             gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>/dev/null \
+               | grep -qE "^${ROM_PREFIX}-${SHORT}-[0-9]{8}\.gbc\$"; then
+            echo "The release already has the ROM for upstream $SHORT, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # INSTALL DEPENDENCIES
+      - name: "Install build dependencies"
+        if: steps.check.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install bison gcc git make libpng-dev -y
+
+      # CHECKOUT + INSTALL RGBDS
+      - name: "Checkout gbdev/rgbds"
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v6
+        with:
+          path: rgbds-src
+          ref: ${{ env.RGBDS_VERSION }}
+          repository: gbdev/rgbds
+
+      - name: "Install gbdev/rgbds"
+        if: steps.check.outputs.build == 'true'
+        working-directory: rgbds-src
+        run: sudo make install -j$(nproc)
+
+      # BUILD ROM
+      - name: "Build polishedcoral"
+        id: build
+        if: steps.check.outputs.build == 'true'
+        env:
+          SHORT: ${{ steps.sync.outputs.short }}
+          DATE: ${{ steps.sync.outputs.date }}
+        run: |
+          rm -rf rgbds-src
+          make -j$(nproc)
+          if [ "$IS_PR" = "true" ]; then
+            rom="${ROM_PREFIX}-pr${{ github.event.number }}-$(git rev-parse --short=7 HEAD).gbc"
+          else
+            rom="${ROM_PREFIX}-${SHORT}-${DATE}.gbc"
+          fi
+          mkdir -p build
+          mv "${ROM_PREFIX}.gbc" "build/$rom"
+          echo "rom=$rom" >> "$GITHUB_OUTPUT"
+          echo "Built $rom"
+
+      # UPLOAD ARTIFACT
+      - name: "Upload polishedcoral artifact"
+        if: steps.check.outputs.build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: "polishedcoral"
+          retention-days: 1
+          path: build/${{ steps.build.outputs.rom }}
+
+      # MOVE THE RELEASE TAG TO THE UPSTREAM COMMIT THE ROM WAS BUILT FROM
+      - name: "Move release tag to the upstream commit"
+        if: steps.check.outputs.build == 'true' && env.IS_PR != 'true'
+        env:
+          BASE: ${{ steps.sync.outputs.base }}
+        run: |
+          git tag -f "$RELEASE_TAG" "$BASE"
+          git push -f origin "refs/tags/$RELEASE_TAG"
+
+      # UPDATE (OR CREATE) THE PRE-RELEASE: replace the ROM, refresh title and notes
+      - name: "Update pre-release"
+        if: steps.check.outputs.build == 'true' && env.IS_PR != 'true'
+        env:
+          ROM: ${{ steps.build.outputs.rom }}
+          BASE: ${{ steps.sync.outputs.base }}
+          SHORT: ${{ steps.sync.outputs.short }}
+        run: |
+          {
+            echo "**Latest Polished Coral beta release**: \`$ROM\`, built from [\`$SHORT\`](https://github.com/${UPSTREAM_REPO}/commit/${BASE})."
+            echo
+            echo '```'
+            git log -1 --format=%s "$BASE"
+            echo '```'
+          } > notes.md
+          cat notes.md
+
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" "build/$ROM" \
+              --verify-tag \
+              --title "$RELEASE_NAME" \
+              --notes-file notes.md \
+              --prerelease
+            exit 0
+          fi
+
+          # upload the new ROM, then delete every other asset (the previous ROM)
+          gh release upload "$RELEASE_TAG" "build/$ROM" --clobber
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '.assets[] | [.id, .name] | @tsv' |
+          while IFS=$'\t' read -r id name; do
+            if [ "$name" != "$ROM" ]; then
+              echo "Removing old asset: $name"
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$id"
+            fi
+          done
+
+          gh release edit "$RELEASE_TAG" \
+            --title "$RELEASE_NAME" \
+            --notes-file notes.md \
+            --prerelease
+
+          # Re-publish so the release page shows the current date. Editing a release never
+          # changes its "published" date, but publishing a draft does. The release is a draft
+          # for only a moment. (Separate calls: GitHub can drop other changes made in the same
+          # call as a draft -> published switch. Uses the ID, since drafts can't be looked up by tag.)
+          release_id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq .id)
+          gh api -X PATCH "repos/$GH_REPO/releases/$release_id" -F draft=true --silent
+          gh api -X PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false -F prerelease=true \
+            --jq '"Published at: " + .published_at'
